@@ -18,7 +18,7 @@ import qc_worker
 
 # --------- CONFIG ---------
 app_name = "FTP Marathon"
-app_version = "1.2.0"
+app_version = "1.3.0"
 
 root_path = Path(r"\\10.0.77.11\Ablage KI Proxy_1\Proxy 10 Mbit")   # like root_path in Marathon's res/config.ini
 work_dir = ".marathon"
@@ -110,7 +110,7 @@ def copy_to_ftp(source: Path, target: Path, size: int, progress: Callable[[int],
 
 # --------- FUNC VORAB-ERGEBNIS ---------
 def load_vorab(path: Path) -> dict[str, Path]:
-    """Passed clips of a Vorab run: {clip_id: report path in <folder>/berichte}; path is the Vorab folder or its vorab.csv.
+    """Checked clips of a Vorab run: {clip_id: report path in <folder>/berichte}; path is the Vorab folder or its vorab.csv.
 
     Raises FileNotFoundError without vorab.csv and ValueError without the columns clip_id, status, bericht.
     """
@@ -124,43 +124,51 @@ def load_vorab(path: Path) -> dict[str, Path]:
         if not required.issubset(reader.fieldnames or ()):
             raise ValueError(f"{csv_path}: keine Vorab-Liste (Spalten clip_id, status, bericht fehlen).")
 
-        reports = {}
-        rejected = set()
+        clips = {}
+        excluded = set()
         for row in reader:
             clip_id = row.get("clip_id")
-            report = row.get("bericht")
             if not clip_id:
                 continue
-            if row.get("status") != "ok" or not report:
-                rejected.add(clip_id)
-                reports.pop(clip_id, None)
+            status, report = row.get("status"), row.get("bericht")
+            if status not in {"ok", "rejected"} or not report:
+                excluded.add(clip_id)
                 continue
-            if clip_id not in rejected:
-                reports.setdefault(clip_id, csv_path.parent / "berichte" / PureWindowsPath(report).name)
-    return reports
+            entry = (status, PureWindowsPath(report).name)
+            if clip_id in clips and clips[clip_id] != entry:
+                excluded.add(clip_id)
+            else:
+                clips.setdefault(clip_id, entry)
+
+    return {
+        clip_id: csv_path.parent / "berichte" / report_name
+        for clip_id, (_, report_name) in clips.items()
+        if clip_id not in excluded
+    }
 
 
-def _vorab_report(job: dict, source: Path, vorab: dict[str, Path]) -> tuple[Path | None, str]:
+def _vorab_report(job: dict, source: Path, vorab: dict[str, Path]) -> tuple[Path | None, str, str]:
     try:
         report = vorab[str(job.get("clip_id"))]
         data = json.loads(report.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("Prüfbericht ist kein JSON-Objekt")
-        if data["state"] != "ok" or data["passed"] is not True:
-            return None, "Bericht nicht bestanden"
+        state, passed = data["state"], data["passed"]
+        if not ((state == "ok" and passed is True) or (state == "rejected" and passed is False)):
+            return None, "", "Bericht weder bestanden noch abgelehnt"
         report_path = data["path"]
         if os.path.normcase(os.path.normpath(report_path)) != os.path.normcase(os.path.normpath(str(source))):
-            return None, f"Bericht gilt für anderen Proxy: {report_path}"
+            return None, "", f"Bericht gilt für anderen Proxy: {report_path}"
         if {tool.get("kind") for tool in data["tools"]} != {entry["tool"] for entry in plan}:
-            return None, "Bericht hat andere Prüftools"
+            return None, "", "Bericht hat andere Prüftools"
         if source.stat().st_mtime > report.stat().st_mtime:
-            return None, "Proxy nach der Vorab-Prüfung geändert"
+            return None, "", "Proxy nach der Vorab-Prüfung geändert"
         summary = data["summary"]
         if not isinstance(summary, str):
             raise ValueError("Prüfbericht enthält keine Zusammenfassung")
     except (OSError, UnicodeError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        return None, f"Bericht nicht lesbar: {exc}"
-    return report, summary
+        return None, "", f"Bericht nicht lesbar: {exc}"
+    return report, state, summary
 
 
 # --------- FUNC JOB ---------
@@ -223,7 +231,7 @@ def run_job(job: dict, output_folder: Path, log_path: Path, vorab: dict[str, Pat
 
     summary = None
     if vorab and str(job.get("clip_id")) in vorab:
-        report, detail = _vorab_report(job, source, vorab)
+        report, state, detail = _vorab_report(job, source, vorab)
         if report is None:
             adapter.log(f"Vorab-Ergebnis nicht verwendet: {detail}")
         else:
@@ -233,6 +241,8 @@ def run_job(job: dict, output_folder: Path, log_path: Path, vorab: dict[str, Pat
                 return adapter.JobReport("failed", f"Vorab-Bericht nicht kopierbar: {exc}", plan_name)
             adapter.log(f"Tonprüfung aus Vorab-Prüfung übernommen: {_short_path(report)}")
             summary = f"Tonprüfung aus Vorab-Prüfung übernommen: {detail}"
+            if state == "rejected":
+                return adapter.JobReport("rejected", summary, plan_name)
 
     if summary is None:
         result = qc_worker.process([source], _tools(), output_folder, on_progress=_console)
@@ -350,23 +360,18 @@ def run_vorab(state_file: Path, folder: Path) -> Path:
     return csv_path
 
 
-def _ask_vorab(ask: Callable[[str], str] = input) -> dict[str, Path]:
-    prompt = "Vorab-Ordner übernehmen (bestandene Clips ohne erneute Tonprüfung), Enter = alle Clips prüfen: "
-    while True:
-        try:
-            answer = ask(prompt).strip().strip('"').strip("'").strip()
-        except EOFError:
-            return {}
-        if not answer:
-            return {}
-        folder = Path(answer)
-        try:
-            vorab = load_vorab(folder)
-        except (FileNotFoundError, ValueError, OSError, UnicodeError) as exc:
-            _say(str(exc))
-            continue
-        _say(f"Vorab-Ergebnis: {len(vorab)} bestandene Clips aus {folder}; für diese entfällt die Tonprüfung.")
-        return vorab
+def _load_vorab_next_to_exe() -> dict[str, Path]:
+    csv_path = _run_folder() / "vorab.csv"
+    if not csv_path.is_file():
+        _say(f"Keine vorab.csv neben der Exe ({csv_path}) – alle Clips werden geprüft.")
+        return {}
+    try:
+        vorab = load_vorab(csv_path)
+    except (ValueError, OSError, UnicodeError) as exc:
+        _say(f"{exc} – alle Clips werden geprüft.")
+        return {}
+    _say(f"Vorab-Ergebnis: {len(vorab)} geprüfte Clips aus {csv_path}; für diese entfällt die Tonprüfung.")
+    return vorab
 
 
 # --------- FUNC CONSOLE ---------
@@ -426,7 +431,7 @@ def main() -> None:
         run_vorab(_ask_state_file(), _run_folder() / f"vorab_{datetime.now():%Y%m%d_%H%M%S}")
         _pause()
         return
-    _run_production(_ask_vorab())
+    _run_production(_load_vorab_next_to_exe())
 
 
 # --------- EXEC ---------

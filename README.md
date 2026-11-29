@@ -91,20 +91,14 @@ Beide Tools lehnen ab. Die Ausnahmen für erwartete Stille gelten hier nicht. Di
 | Ergebnis | `status` | Report |
 |---|---|---|
 | Prüfung bestanden und Kopie vollständig | `ok` | zusätzlich `ftp_file` (= `ftp_name`) und `size` |
-| Prüfung nicht bestanden | `rejected` | Kurztext mit den nicht bestandenen Tools; keine Kopie |
+| Prüfung nicht bestanden | `rejected` | Kurztext; keine FTP-Kopie (bei Vorab-Übernahme: Tonprüfung übernommen) |
 | Job ungültig, Quelle unlesbar oder falsche Größe, Tool nicht ausführbar, Kopie fehlgeschlagen | `failed` | Kurztext mit dem Grund; keine Kopie |
 
 #### Vorab-Ergebnis übernehmen
 
-Beim Produktionsstart kann ein Ordner `vorab_<…>` oder eine `vorab.csv` übernommen werden; Enter lässt alle Clips normal prüfen. Übersprungen wird die Tonprüfung nur, wenn:
+Beim Produktionsstart lädt der Worker automatisch `vorab.csv` neben der EXE bzw. in `marathon/`; die Berichte liegen daneben in `berichte/`. Ohne Datei werden alle Clips geprüft. Übernommen werden Clips mit Status `ok` oder `rejected`; `error` wird neu geprüft. Voraussetzung ist ein passender Bericht (bestanden bei `ok`, abgelehnt bei `rejected`), derselbe Proxy-Pfad wie `input`, dieselben Prüftools wie `ftp_ton` und ein Proxy, der nicht neuer als der Bericht ist.
 
-- der Clip in `vorab.csv` den Status `ok` hat;
-- der Bericht unter `berichte/` bestanden ist;
-- der Bericht denselben Proxy-Pfad wie `input` enthält;
-- die Prüftools mit `ftp_ton` übereinstimmen;
-- der Proxy nicht neuer als der Bericht ist.
-
-Andernfalls läuft die normale Prüfung; der Worker protokolliert `Vorab-Ergebnis nicht verwendet`. Die Größenprüfung bleibt unverändert. Bei gültigem Vorab-Ergebnis wird der Bericht in `output_folder` kopiert und der Proxy wie gewohnt auf den FTP kopiert. Das Ergebnis lautet `Tonprüfung aus Vorab-Prüfung übernommen: …`. Ist der Bericht nicht kopierbar, lautet der Jobstatus `failed` und es erfolgt keine FTP-Kopie.
+Bei `ok` wird der Bericht nach `output_folder` und der Proxy auf den FTP kopiert. Bei `rejected` wird der Bericht nach `output_folder` kopiert und der Job erhält den Status `rejected`; es erfolgt keine FTP-Kopie. In beiden Fällen lautet das Ergebnis `Tonprüfung aus Vorab-Prüfung übernommen: …`.
 
 Ungültig sind Jobs ohne `input`, ohne positive ganze Zahl in `size`, ohne vollständigen Pfad in `ftp_dir` und ohne gültigen Dateinamen in `ftp_name`. Beenden mit `Strg+C`: Eine angefangene Kopie wird entfernt, der Job beim nächsten Start als `failed` gemeldet.
 

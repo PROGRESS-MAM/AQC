@@ -79,7 +79,10 @@ def test_load_vorab(tmp_path):
         _row("5", "rejected", "5.wav.aqc.json"),
     ])
 
-    expected = {"1": folder / "berichte" / "1.wav.aqc.json"}
+    expected = {
+        "1": folder / "berichte" / "1.wav.aqc.json",
+        "2": folder / "berichte" / "2.wav.aqc.json",
+    }
     assert ftp_marathon.load_vorab(folder) == expected
     assert ftp_marathon.load_vorab(csv_path) == expected
 
@@ -115,8 +118,26 @@ def test_skip_copies_without_check(worker, tmp_path):
     assert any("Tonprüfung aus Vorab-Prüfung übernommen:" in message for message in worker.logs)
 
 
+def test_skip_rejected_without_check(worker, tmp_path):
+    report = _report(worker.source, state="rejected", passed=False)
+    vorab = _successful_vorab(worker, report=report)
+    report_path = vorab["42"]
+    os.utime(report_path, (worker.source.stat().st_mtime + 2, worker.source.stat().st_mtime + 2))
+    output_folder = tmp_path / "output"
+    output_folder.mkdir()
+
+    result = ftp_marathon.run_job(worker.job, output_folder, tmp_path / "worker.log", vorab)
+
+    assert result.status == "rejected"
+    assert result.result.startswith("Tonprüfung aus Vorab-Prüfung übernommen: ")
+    assert worker.calls == []
+    assert not list(worker.ftp_dir.glob("*"))
+    assert not list(worker.ftp_dir.glob(".*.part"))
+    assert (output_folder / report_path.name).read_bytes() == report_path.read_bytes()
+
+
 @pytest.mark.parametrize("case", [
-    "rejected", "passed_false", "other_path", "other_tools", "source_newer",
+    "rejected", "passed_false", "error_state", "other_path", "other_tools", "source_newer",
     "missing_report", "bad_json", "missing_clip",
 ])
 def test_no_skip(worker, tmp_path, case):
@@ -126,6 +147,9 @@ def test_no_skip(worker, tmp_path, case):
     if case == "rejected":
         report_data["state"] = "rejected"
     elif case == "passed_false":
+        report_data["passed"] = False
+    elif case == "error_state":
+        report_data["state"] = "error"
         report_data["passed"] = False
     elif case == "other_path":
         report_data["path"] = str(worker.tmp_path / "other.wav")
@@ -170,8 +194,9 @@ def test_skip_size_mismatch(worker, tmp_path):
     assert not (output_folder / vorab["42"].name).exists()
 
 
-def test_skip_report_copy_fails(worker, tmp_path, monkeypatch):
-    vorab = _successful_vorab(worker)
+def test_skip_rejected_report_copy_fails(worker, tmp_path, monkeypatch):
+    report = _report(worker.source, state="rejected", passed=False)
+    vorab = _successful_vorab(worker, report=report)
     output_folder = tmp_path / "output"
     output_folder.mkdir()
     def fail_copy(*args, **kwargs):
@@ -187,21 +212,22 @@ def test_skip_report_copy_fails(worker, tmp_path, monkeypatch):
     assert not (worker.ftp_dir / worker.job["ftp_name"]).exists()
 
 
-def test_ask_vorab(tmp_path, monkeypatch):
+def test_load_vorab_next_to_exe(tmp_path, monkeypatch):
     messages = []
     monkeypatch.setattr(ftp_marathon, "_say", messages.append)
-    folder = tmp_path / "vorab_1"
-    _write_vorab(folder, [_row("42", report_name="42.wav.aqc.json")])
-    answers = iter([str(tmp_path / "missing"), f'"{folder}"'])
-    asked = []
+    monkeypatch.setattr(ftp_marathon, "_run_folder", lambda: tmp_path)
 
-    result = ftp_marathon._ask_vorab(lambda prompt: (asked.append(prompt), next(answers))[1])
+    assert ftp_marathon._load_vorab_next_to_exe() == {}
+    assert "Keine vorab.csv" in messages[-1]
 
-    assert result == {"42": folder / "berichte" / "42.wav.aqc.json"}
-    assert len(asked) == 2
-    assert "Vorab-Ergebnis: 1 bestandene Clips" in messages[-1]
-    assert ftp_marathon._ask_vorab(lambda prompt: "") == {}
-    assert ftp_marathon._ask_vorab(lambda prompt: (_ for _ in ()).throw(EOFError())) == {}
+    _write_vorab(tmp_path, [_row("42", report_name="42.wav.aqc.json")])
+    result = ftp_marathon._load_vorab_next_to_exe()
+    assert result == {"42": tmp_path / "berichte" / "42.wav.aqc.json"}
+    assert "Vorab-Ergebnis: 1 geprüfte Clips" in messages[-1]
+
+    (tmp_path / "vorab.csv").write_text("clip_id;status\n42;ok\n", encoding="utf-8-sig")
+    assert ftp_marathon._load_vorab_next_to_exe() == {}
+    assert "alle Clips werden geprüft" in messages[-1]
 
 
 def test_main_production_passes_vorab(monkeypatch):
@@ -210,7 +236,7 @@ def test_main_production_passes_vorab(monkeypatch):
     monkeypatch.setattr(ftp_marathon, "_say", lambda message: None)
     monkeypatch.setattr(ftp_marathon, "_check_plan", lambda: None)
     monkeypatch.setattr(ftp_marathon, "_ask_mode", lambda: "produktion")
-    monkeypatch.setattr(ftp_marathon, "_ask_vorab", lambda: expected)
+    monkeypatch.setattr(ftp_marathon, "_load_vorab_next_to_exe", lambda: expected)
     monkeypatch.setattr(ftp_marathon, "_run_production", captured.append)
 
     ftp_marathon.main()
