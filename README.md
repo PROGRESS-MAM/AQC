@@ -63,7 +63,9 @@ Ergebnis: `dist/qc_marathon_<app_version>.exe` mit Adapter, Worker, AQC, `marath
 
 ## FTP-Worker
 
-Prüft freigegebene Proxys auf Ton und kopiert nur bestandene Proxys auf den FTP. Marathon legt die Jobs mit `send-to-ftp` und der Job-Schleife aus. Der Worker heißt `<Rechnername>-FTP`.
+Der FTP-Worker prüft freigegebene Proxys im Prüfplan `ftp_ton` ausschließlich mit `audible_sound` (Config `hoerbarer_ton`) auf hörbaren Ton und meldet das Urteil dieses Tontests an Marathon. Ein übernommener Prüfbericht bleibt dabei unverändert.
+
+Marathon legt die Jobs mit `send-to-ftp` und der Job-Schleife aus. Der Worker heißt `<Rechnername>-FTP`.
 
 Start als Skript mit `python -m marathon.ftp_marathon`, als EXE mit `ftp_marathon_<version>.exe`. Gebaut wird die EXE mit `python marathon/build_ftp.py`; das Ergebnis liegt in `dist/`. Nach dem Start fragt der Worker den Modus ab:
 
@@ -73,38 +75,40 @@ Modus wählen: [1] Produktion (Jobs von Marathon, Kopie auf den FTP)  [2] Vorab-
 
 ### Prüfplan `ftp_ton`
 
-| Tool | Config | bestanden, wenn |
+| Test | Config | bestanden, wenn |
 |---|---|---|
-| `audible_sound` | `hoerbarer_ton` | jeder Kanal hat hörbaren Ton (siehe Prüftool `audible_sound`) |
-| `sound_quality` | `ton_qualitaet` | Ton nicht dumpf, Lautheit und True Peak innerhalb EBU R128 (siehe Prüftool `sound_quality`) |
+| `audible_sound` | `hoerbarer_ton` | jeder Kanal hörbaren Ton enthält (siehe Prüftool `audible_sound`) |
 
-Beide Tools lehnen ab. Die Ausnahmen für erwartete Stille gelten hier nicht. Die Werte stehen in `marathon/configs/hoerbarer_ton.toml` und `marathon/configs/ton_qualitaet.toml` und gelten erst mit einem neuen Build.
+`BESTANDEN` im Tontest ergibt `ok`, `NICHT BESTANDEN` ergibt `rejected`. Ist der Test nicht ausführbar oder gibt es in einem zuordenbaren Bericht kein eindeutiges Ergebnis des Tontests, ergibt sich `failed`. Die Ausnahmen für erwartete Stille gelten hier nicht. Die Konfiguration liegt unter `marathon/configs/hoerbarer_ton.toml` und gilt mit einem neuen Build.
 
 ### Produktion
 
 1. Job aus `<work_dir>/ftp/offen` übernehmen (Adapter ab 1.4.0, Heartbeat wie bei den anderen Workern).
 2. Größe des Proxys aus `input` mit `size` im Job vergleichen; bei Abweichung `failed`.
-3. Prüfplan ausführen; Prüfbericht `<clip>.aqc.json` in `output_folder`.
-4. Nur bei bestandener Prüfung nach `ftp_dir` unter `ftp_name` kopieren. Die Kopie entsteht als `.<ftp_name>.part` und wird erst am Ende umbenannt. Eine vorhandene Datei gleicher Größe gilt als bereits kopiert, eine mit anderer Größe wird ersetzt.
-5. Report in `report_folder`; `preset` ist `ftp_ton`.
+3. Einen verwertbaren Vorab-Bericht für dieselbe Clip-ID und denselben Proxy-Pfad übernehmen, sofern der Proxy nicht neuer als der Bericht ist. Sonst ausschließlich den Tontest `audible_sound` ausführen. Ein verwertbarer Bericht kann aus einem historischen Lauf mit beiden Tools (`audible_sound` und `sound_quality`) oder aus einem neuen Lauf mit nur `audible_sound` stammen.
+4. Einen verwendeten Bericht unverändert nach `output_folder` kopieren. Der wirksame Marathon-Status und die Job-Zusammenfassung folgen ausschließlich dem Einzelstatus von `audible_sound`, nicht dem Gesamtstatus eines historischen Berichts. Historische Felder wie `sound_quality` (Config `ton_qualitaet`) bleiben Teil des unveränderten Berichts.
+5. Nur bei `ok` nach `ftp_dir` unter `ftp_name` kopieren. Die Kopie entsteht als `.<ftp_name>.part` und wird erst am Ende umbenannt. Eine vorhandene Datei gleicher Größe gilt als bereits kopiert, eine mit anderer Größe wird ersetzt.
+6. Report in `report_folder`; `preset` ist `ftp_ton`.
 
-| Ergebnis | `status` | Report |
+Ein CSV-Status `error` ist allein kein Grund, einen vorhandenen verwertbaren Bericht zu verwerfen und den Clip pauschal erneut zu prüfen. Für einen verwertbaren Bericht entscheidet weiterhin ausschließlich der eindeutige Tontest-Status. Bei fehlendem oder unbrauchbarem Bericht wird ausschließlich `audible_sound` erneut ausgeführt.
+
+| Ergebnis des Tontests | `status` | Report und Kopie |
 |---|---|---|
-| Prüfung bestanden und Kopie vollständig | `ok` | zusätzlich `ftp_file` (= `ftp_name`) und `size` |
-| Prüfung nicht bestanden | `rejected` | Kurztext; keine FTP-Kopie (bei Vorab-Übernahme: Tonprüfung übernommen) |
-| Job ungültig, Quelle unlesbar oder falsche Größe, Tool nicht ausführbar, Kopie fehlgeschlagen | `failed` | Kurztext mit dem Grund; keine Kopie |
+| `BESTANDEN` und Kopie vollständig | `ok` | zusätzlich `ftp_file` (= `ftp_name`) und `size`; Proxy wird kopiert |
+| `NICHT BESTANDEN` | `rejected` | Kurztext; keine FTP-Kopie |
+| Test nicht ausführbar, kein eindeutiger Tontest in einem zuordenbaren Bericht, Job ungültig, Quelle unlesbar oder falsche Größe, Kopie fehlgeschlagen | `failed` | Kurztext mit dem Grund; keine FTP-Kopie |
 
 #### Vorab-Ergebnis übernehmen
 
-Beim Produktionsstart lädt der Worker automatisch `vorab.csv` neben der EXE bzw. in `marathon/`; die Berichte liegen daneben in `berichte/`. Ohne Datei werden alle Clips geprüft. Übernommen werden Clips mit Status `ok` oder `rejected`; `error` wird neu geprüft. Voraussetzung ist ein passender Bericht (bestanden bei `ok`, abgelehnt bei `rejected`), derselbe Proxy-Pfad wie `input`, dieselben Prüftools wie `ftp_ton` und ein Proxy, der nicht neuer als der Bericht ist.
+Beim Produktionsstart lädt der Worker automatisch `vorab.csv` neben der EXE bzw. in `marathon/`; die Berichte liegen daneben in `berichte/`. Übernommen wird ein verwertbarer und zuordenbarer Bericht für dieselbe Clip-ID und denselben Proxy-Pfad, wenn der Proxy nicht neuer als der Bericht ist. Historische Berichte mit beiden Tools und neue Berichte mit nur `audible_sound` werden inhaltlich unverändert kopiert. Maßgeblich für Marathon ist ausschließlich der eindeutige Einzelstatus von `audible_sound`; ein vorhandenes historisches Gesamtergebnis wird nicht als Marathon-Urteil übernommen. Ein CSV-Status `error` führt bei einem verwertbaren Bericht nicht pauschal zu einer erneuten Prüfung. Fehlt der Bericht oder ist er unbrauchbar, wird nur `audible_sound` erneut ausgeführt.
 
-Bei `ok` wird der Bericht nach `output_folder` und der Proxy auf den FTP kopiert. Bei `rejected` wird der Bericht nach `output_folder` kopiert und der Job erhält den Status `rejected`; es erfolgt keine FTP-Kopie. In beiden Fällen lautet das Ergebnis `Tonprüfung aus Vorab-Prüfung übernommen: …`.
+Bei `ok` wird der Bericht nach `output_folder` und der Proxy auf den FTP kopiert. Bei `rejected` wird der Bericht nach `output_folder` kopiert und der Job erhält den Status `rejected`; es erfolgt keine FTP-Kopie. Bei `failed` erfolgt ebenfalls keine FTP-Kopie. Die Job-Zusammenfassung nennt den maßgeblichen Tontest und gibt keine abweichende Gesamtbewertung des historischen Berichts wieder.
 
 Ungültig sind Jobs ohne `input`, ohne positive ganze Zahl in `size`, ohne vollständigen Pfad in `ftp_dir` und ohne gültigen Dateinamen in `ftp_name`. Beenden mit `Strg+C`: Eine angefangene Kopie wird entfernt, der Job beim nächsten Start als `failed` gemeldet.
 
 ### Vorab-Prüfung
 
-Prüft alle bereiten Clips mit demselben Prüfplan, ohne Jobs von Marathon, ohne Heartbeat und ohne Kopie.
+Prüft alle bereiten Clips ausschließlich mit `audible_sound`, ohne Jobs von Marathon, ohne Heartbeat und ohne Kopie.
 
 - Der Worker fragt nach dem Pfad zu Marathons `state/marathon.json` (JSON-Version 8); Anführungszeichen werden entfernt. Die Datei wird nur gelesen.
 - Geprüft werden aktive, bereite Clips mit Proxy, die noch nicht auf den FTP kopiert sind, sortiert nach Clip-ID. Der Proxy liegt unter `root_path/<files.proxy.folder>/<files.proxy.name>`.
@@ -115,11 +119,13 @@ Prüft alle bereiten Clips mit demselben Prüfplan, ohne Jobs von Marathon, ohne
 |---|---|
 | `clip_id`, `kollektion`, `identifier`, `titel` | aus der Marathon-JSON |
 | `datei` | Dateiname des Proxys |
-| `status` | `ok`, `rejected` oder `error` |
+| `status` | `ok`, `rejected` oder `error` entsprechend dem Tontest; nicht ausführbar oder ohne eindeutiges Ergebnis ergibt `error` in der Vorab-CSV |
 | `kurztext` | Ergebnis in einem Satz |
-| `audible_sound`, `sound_quality` | Status des Tools und je Fehler `<Kriterium> Stream <n> Kanal <k>: <Ist-Wert>` |
-| `audible_sound_werte`, `sound_quality_werte` | Ist-Werte des Tools (Zeilen aus `info`) |
+| `audible_sound` | Status des Tontests und je Fehler `<Kriterium> Stream <n> Kanal <k>: <Ist-Wert>` |
+| `audible_sound_werte` | Ist-Werte des Tontests (Zeilen aus `info`) |
 | `bericht` | Pfad des Prüfberichts |
+
+Neue Vorab-CSV-Dateien enthalten nur diese Spalten für den Tontest; Felder wie `sound_quality` und `sound_quality_werte` kommen nur in historischen CSV-Dateien vor und werden nicht nachträglich geändert.
 
 `Strg+C` beendet die Vorab-Prüfung; die Liste enthält alle bis dahin fertigen Clips. Am Ende und nach einem Fehler wartet das Fenster auf Enter.
 

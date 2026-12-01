@@ -10,3 +10,5 @@ res
 *.py[cod]
 .pytest_cache/
 .env
+*.env
+*.csv

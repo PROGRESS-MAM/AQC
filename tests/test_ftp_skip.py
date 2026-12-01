@@ -58,13 +58,14 @@ def _report(source, *, state="ok", passed=True, path=None, tools=None):
     return {"state": state, "passed": passed, "summary": "Vorab bestanden",
             "path": str(path if path is not None else source),
             "tools": tools if tools is not None else [
-                {"kind": "audible_sound"}, {"kind": "sound_quality"}]}
+                {"kind": "audible_sound", "status": "BESTANDEN", "failures": [], "info": []},
+                {"kind": "sound_quality", "status": "BESTANDEN", "failures": [], "info": []}]}
 
 
 def _successful_vorab(worker, *, clip_id="42", report_name="42.wav.aqc.json", report=None):
     folder = worker.tmp_path / "vorab_1"
-    _write_vorab(folder, [_row(clip_id, report_name=report_name)],
-                 {report_name: report if report is not None else _report(worker.source)})
+    report = report if report is not None else _report(worker.source)
+    _write_vorab(folder, [_row(clip_id, report["state"], report_name)], {report_name: report})
     return ftp_marathon.load_vorab(folder)
 
 
@@ -82,6 +83,7 @@ def test_load_vorab(tmp_path):
     expected = {
         "1": folder / "berichte" / "1.wav.aqc.json",
         "2": folder / "berichte" / "2.wav.aqc.json",
+        "3": folder / "berichte" / "3.wav.aqc.json",
     }
     assert ftp_marathon.load_vorab(folder) == expected
     assert ftp_marathon.load_vorab(csv_path) == expected
@@ -119,7 +121,10 @@ def test_skip_copies_without_check(worker, tmp_path):
 
 
 def test_skip_rejected_without_check(worker, tmp_path):
-    report = _report(worker.source, state="rejected", passed=False)
+    report = _report(worker.source, state="rejected", passed=False, tools=[
+        {"kind": "audible_sound", "status": "NICHT BESTANDEN", "failures": [], "info": []},
+        {"kind": "sound_quality", "status": "BESTANDEN", "failures": [], "info": []},
+    ])
     vorab = _successful_vorab(worker, report=report)
     report_path = vorab["42"]
     os.utime(report_path, (worker.source.stat().st_mtime + 2, worker.source.stat().st_mtime + 2))
@@ -137,24 +142,24 @@ def test_skip_rejected_without_check(worker, tmp_path):
 
 
 @pytest.mark.parametrize("case", [
-    "rejected", "passed_false", "error_state", "other_path", "other_tools", "source_newer",
+    "inconsistent_pair", "passed_false", "error_true", "other_path", "other_tools", "source_newer",
     "missing_report", "bad_json", "missing_clip",
 ])
 def test_no_skip(worker, tmp_path, case):
     report_data = _report(worker.source)
     vorab = _successful_vorab(worker, report=report_data)
     report_path = vorab["42"]
-    if case == "rejected":
+    if case == "inconsistent_pair":
         report_data["state"] = "rejected"
     elif case == "passed_false":
         report_data["passed"] = False
-    elif case == "error_state":
+    elif case == "error_true":
         report_data["state"] = "error"
-        report_data["passed"] = False
+        report_data["passed"] = True
     elif case == "other_path":
         report_data["path"] = str(worker.tmp_path / "other.wav")
     elif case == "other_tools":
-        report_data["tools"] = [{"kind": "audible_sound"}]
+        report_data["tools"] = [{"kind": "foreign_tool", "status": "BESTANDEN"}]
     elif case == "source_newer":
         os.utime(report_path, (worker.source.stat().st_mtime - 10, worker.source.stat().st_mtime - 10))
         os.utime(worker.source, (worker.source.stat().st_mtime + 10, worker.source.stat().st_mtime + 10))
@@ -174,9 +179,98 @@ def test_no_skip(worker, tmp_path, case):
     assert result.status == "ok"
     assert result.result == "Prüfung bestanden"
     assert len(worker.calls) == 1
+    assert worker.calls[0][1] == [{"tool": "audible_sound", "config": ftp_marathon.config_folder / "hoerbarer_ton.toml"}]
     assert (worker.ftp_dir / worker.job["ftp_name"]).read_bytes() == worker.source.read_bytes()
     if case != "missing_clip":
         assert any("Vorab-Ergebnis nicht verwendet:" in message for message in worker.logs)
+
+
+@pytest.mark.parametrize(("test2_status", "state"), [
+    ("NICHT BESTANDEN", "rejected"),
+    ("NICHT AUSFÜHRBAR", "error"),
+])
+def test_skip_uses_audible_success_despite_test2(worker, tmp_path, test2_status, state):
+    report = _report(worker.source, state=state, passed=False, tools=[
+        {"kind": "audible_sound", "status": "BESTANDEN", "failures": [], "info": []},
+        {"kind": "sound_quality", "status": test2_status, "failures": [], "info": []},
+    ])
+    vorab = _successful_vorab(worker, report=report)
+    report_path = vorab["42"]
+    os.utime(report_path, (worker.source.stat().st_mtime + 2, worker.source.stat().st_mtime + 2))
+    output_folder = tmp_path / "output"
+    output_folder.mkdir()
+
+    result = ftp_marathon.run_job(worker.job, output_folder, tmp_path / "worker.log", vorab)
+
+    assert result.status == "ok"
+    assert "hörbarer ton" in result.result.casefold()
+    assert "nicht bestanden" not in result.result.casefold()
+    assert worker.calls == []
+    assert (worker.ftp_dir / worker.job["ftp_name"]).read_bytes() == worker.source.read_bytes()
+    assert (output_folder / report_path.name).read_bytes() == report_path.read_bytes()
+
+
+def test_skip_accepts_single_tool_report(worker, tmp_path):
+    report = _report(worker.source, tools=[
+        {"kind": "audible_sound", "status": "BESTANDEN", "failures": [], "info": []},
+    ])
+    vorab = _successful_vorab(worker, report=report)
+    report_path = vorab["42"]
+    os.utime(report_path, (worker.source.stat().st_mtime + 2, worker.source.stat().st_mtime + 2))
+    output_folder = tmp_path / "output"
+    output_folder.mkdir()
+
+    result = ftp_marathon.run_job(worker.job, output_folder, tmp_path / "worker.log", vorab)
+
+    assert result.status == "ok"
+    assert worker.calls == []
+    assert (output_folder / report_path.name).read_bytes() == report_path.read_bytes()
+
+
+@pytest.mark.parametrize("test_status, expected_status", [
+    ("NICHT BESTANDEN", "rejected"),
+    ("NICHT AUSFÜHRBAR", "failed"),
+])
+def test_skip_maps_audible_status(worker, tmp_path, test_status, expected_status):
+    state, passed = ("rejected", False) if expected_status == "rejected" else ("error", False)
+    report = _report(worker.source, state=state, passed=passed, tools=[
+        {"kind": "audible_sound", "status": test_status, "failures": [], "info": []},
+    ])
+    vorab = _successful_vorab(worker, report=report)
+    report_path = vorab["42"]
+    os.utime(report_path, (worker.source.stat().st_mtime + 2, worker.source.stat().st_mtime + 2))
+    output_folder = tmp_path / "output"
+    output_folder.mkdir()
+
+    result = ftp_marathon.run_job(worker.job, output_folder, tmp_path / "worker.log", vorab)
+
+    assert result.status == expected_status
+    assert worker.calls == []
+    assert not (worker.ftp_dir / worker.job["ftp_name"]).exists()
+    assert (output_folder / report_path.name).read_bytes() == report_path.read_bytes()
+
+
+@pytest.mark.parametrize("tools", [
+    [],
+    [{"kind": "audible_sound"}],
+    [{"kind": "audible_sound", "status": "BESTANDEN"},
+     {"kind": "audible_sound", "status": "NICHT BESTANDEN"}],
+    [{"kind": "audible_sound", "status": "UNKNOWN"}],
+])
+def test_skip_fails_without_unambiguous_audible_result(worker, tmp_path, tools):
+    report = _report(worker.source, state="error", passed=False, tools=tools)
+    vorab = _successful_vorab(worker, report=report)
+    report_path = vorab["42"]
+    os.utime(report_path, (worker.source.stat().st_mtime + 2, worker.source.stat().st_mtime + 2))
+    output_folder = tmp_path / "output"
+    output_folder.mkdir()
+
+    result = ftp_marathon.run_job(worker.job, output_folder, tmp_path / "worker.log", vorab)
+
+    assert result.status == "failed"
+    assert worker.calls == []
+    assert not (worker.ftp_dir / worker.job["ftp_name"]).exists()
+    assert (output_folder / report_path.name).read_bytes() == report_path.read_bytes()
 
 
 def test_skip_size_mismatch(worker, tmp_path):
@@ -195,10 +289,31 @@ def test_skip_size_mismatch(worker, tmp_path):
 
 
 def test_skip_rejected_report_copy_fails(worker, tmp_path, monkeypatch):
-    report = _report(worker.source, state="rejected", passed=False)
+    report = _report(worker.source, state="rejected", passed=False, tools=[
+        {"kind": "audible_sound", "status": "NICHT BESTANDEN", "failures": [], "info": []},
+        {"kind": "sound_quality", "status": "BESTANDEN", "failures": [], "info": []},
+    ])
     vorab = _successful_vorab(worker, report=report)
     output_folder = tmp_path / "output"
     output_folder.mkdir()
+    def fail_copy(*args, **kwargs):
+        raise OSError("nicht schreibbar")
+
+    monkeypatch.setattr(ftp_marathon.shutil, "copy2", fail_copy)
+
+    result = ftp_marathon.run_job(worker.job, output_folder, tmp_path / "worker.log", vorab)
+
+    assert result.status == "failed"
+    assert "Vorab-Bericht nicht kopierbar" in result.result
+    assert worker.calls == []
+    assert not (worker.ftp_dir / worker.job["ftp_name"]).exists()
+
+
+def test_skip_successful_report_copy_fails(worker, tmp_path, monkeypatch):
+    vorab = _successful_vorab(worker)
+    output_folder = tmp_path / "output"
+    output_folder.mkdir()
+
     def fail_copy(*args, **kwargs):
         raise OSError("nicht schreibbar")
 

@@ -84,11 +84,17 @@ def test_run_vorab(tmp_path, monkeypatch):
         rows = list(csv.DictReader(handle, delimiter=";"))
         handle.seek(0)
         header = next(csv.reader(handle, delimiter=";"))
+    assert ftp_marathon.plan == [{"tool": "audible_sound", "config": "hoerbarer_ton"}]
     assert header == list(ftp_marathon.csv_columns)
+    assert "sound_quality" not in header and "sound_quality_werte" not in header
     assert [row["status"] for row in rows] == ["ok", "rejected", "error"]
     assert rows[1]["audible_sound"].startswith("NICHT BESTANDEN")
-    assert "Lautheit=" in rows[0]["sound_quality_werte"]
-    assert len(list((tmp_path / "out" / "berichte").glob("*.aqc.json"))) == 2
+    assert rows[0]["audible_sound"].startswith("BESTANDEN")
+    assert "sound_quality" not in rows[0]
+    reports = list((tmp_path / "out" / "berichte").glob("*.aqc.json"))
+    assert len(reports) == 2
+    assert all([tool["kind"] for tool in json.loads(report.read_text(encoding="utf-8"))["tools"]]
+               == ["audible_sound"] for report in reports)
 
 
 def test_vorab_ctrl_c(tmp_path, monkeypatch):

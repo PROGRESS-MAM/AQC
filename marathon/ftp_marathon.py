@@ -12,6 +12,7 @@ import tomllib
 import traceback
 import unicodedata
 from toolbox import tb_write_log
+from aqc.aqc import status_texts
 from marathon import marathon_adapter as adapter
 import qc_worker
 
@@ -26,10 +27,7 @@ poll_seconds = 30
 heartbeat_seconds = 30
 stage = "FTP"
 plan_name = "ftp_ton"
-plan = [
-    {"tool": "audible_sound", "config": "hoerbarer_ton"},
-    {"tool": "sound_quality", "config": "ton_qualitaet"},
-]
+plan = [{"tool": "audible_sound", "config": "hoerbarer_ton"}]
 state_version = 8
 copy_chunk = 8 * 1024 * 1024
 job_status = {"ok": "ok", "rejected": "rejected", "error": "failed"}
@@ -131,7 +129,7 @@ def load_vorab(path: Path) -> dict[str, Path]:
             if not clip_id:
                 continue
             status, report = row.get("status"), row.get("bericht")
-            if status not in {"ok", "rejected"} or not report:
+            if status not in {"ok", "rejected", "error"} or not report:
                 excluded.add(clip_id)
                 continue
             entry = (status, PureWindowsPath(report).name)
@@ -154,21 +152,40 @@ def _vorab_report(job: dict, source: Path, vorab: dict[str, Path]) -> tuple[Path
         if not isinstance(data, dict):
             raise ValueError("Prüfbericht ist kein JSON-Objekt")
         state, passed = data["state"], data["passed"]
-        if not ((state == "ok" and passed is True) or (state == "rejected" and passed is False)):
-            return None, "", "Bericht weder bestanden noch abgelehnt"
+        if not ((state == "ok" and passed is True)
+                or (state in {"rejected", "error"} and passed is False)):
+            return None, "", "Bericht hat inkonsistentes Gesamtergebnis"
         report_path = data["path"]
         if os.path.normcase(os.path.normpath(report_path)) != os.path.normcase(os.path.normpath(str(source))):
             return None, "", f"Bericht gilt für anderen Proxy: {report_path}"
-        if {tool.get("kind") for tool in data["tools"]} != {entry["tool"] for entry in plan}:
+        tools = data["tools"]
+        if not isinstance(tools, list) or not all(isinstance(tool, dict) for tool in tools):
+            return None, "", "Bericht hat ungültige Prüftools"
+        kinds = [tool.get("kind") for tool in tools]
+        if any(kind not in {"audible_sound", "sound_quality"} for kind in kinds):
             return None, "", "Bericht hat andere Prüftools"
         if source.stat().st_mtime > report.stat().st_mtime:
             return None, "", "Proxy nach der Vorab-Prüfung geändert"
-        summary = data["summary"]
-        if not isinstance(summary, str):
+        if not isinstance(data.get("summary"), str):
             raise ValueError("Prüfbericht enthält keine Zusammenfassung")
+        audible = [tool for tool in tools if tool.get("kind") == "audible_sound"]
+        if len(audible) > 1:
+            return report, "error", "Hörbarer Ton nicht eindeutig"
+        if len(audible) != 1:
+            return report, "error", "Hörbarer Ton nicht ausgeführt"
+        status = audible[0].get("status")
+        if status == status_texts[True]:
+            result_state = "ok"
+        elif status == status_texts[False]:
+            result_state = "rejected"
+        elif status == status_texts[None]:
+            result_state = "error"
+        else:
+            return report, "error", f"Hörbarer Ton: kein eindeutiges Ergebnis ({status or 'Status fehlt'})"
+        return report, result_state, f"Hörbarer Ton: {status}"
     except (OSError, UnicodeError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return None, "", f"Bericht nicht lesbar: {exc}"
-    return report, state, summary
+
 
 
 # --------- FUNC JOB ---------
@@ -241,8 +258,8 @@ def run_job(job: dict, output_folder: Path, log_path: Path, vorab: dict[str, Pat
                 return adapter.JobReport("failed", f"Vorab-Bericht nicht kopierbar: {exc}", plan_name)
             adapter.log(f"Tonprüfung aus Vorab-Prüfung übernommen: {_short_path(report)}")
             summary = f"Tonprüfung aus Vorab-Prüfung übernommen: {detail}"
-            if state == "rejected":
-                return adapter.JobReport("rejected", summary, plan_name)
+            if state != "ok":
+                return adapter.JobReport(job_status[state], summary, plan_name)
 
     if summary is None:
         result = qc_worker.process([source], _tools(), output_folder, on_progress=_console)
